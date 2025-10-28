@@ -36,7 +36,7 @@ router.get("/:discountId", async (req, res) => {
     //ส่งกลับแค่แถวเดียว
     res.status(200).json(rows[0]);
   } catch (err: any) {
-    console.error("error discount:", error);
+    console.error("error discount:", err);
     return res.status(500).json({ error: err.message });
   }
 });
@@ -142,5 +142,36 @@ router.delete("/delete/:discId", async (req, res) => {
   } catch (error) {
     console.log("Error while deleting a game from the database:", error);
     return res.status(500).json({ message: "Internal Server Error" });
+  }
+});
+//-------------------------------------------------------
+//for get discount by code
+router.get("/code/:code", async (req, res) => {
+  const { code } = req.params;
+  try {
+    if (!code) {
+      return res.status(400).json({ message: "Discount code is required." });
+    }
+
+    // (สมมติว่าตารางชื่อ discount และ คอลัมน์ชื่อ discount_code)
+    const sql = "SELECT * FROM discount WHERE discount_code = ?";
+    const [rows] = await conn.query<RowDataPacket[]>(sql, [code]);
+
+    if (rows.length === 0) {
+      // ไม่พบโค้ดนี้
+      return res.status(404).json({ message: "Invalid discount code." });
+    }
+
+    const discount = rows[0];
+
+    // (Optional) ตรวจสอบเงื่อนไขอื่นๆ
+    // เช่น if (discount.max_quantity <= 0) { ... }
+    
+    // ส่งข้อมูลส่วนลดกลับไป
+    res.status(200).json(discount);
+
+  } catch (err: any) {
+    console.error("Error fetching discount by code:", err);
+    return res.status(500).json({ error: err.message });
   }
 });

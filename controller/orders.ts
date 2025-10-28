@@ -1,269 +1,176 @@
 import { Router } from "express";
 import conn from "../db/dbconnect";
 import { authMiddleware } from "../middleware/auth_middleware";
-import { ResultSetHeader } from "mysql2";
+import { ResultSetHeader, RowDataPacket } from "mysql2";
 import { Games } from "../model/game_int";
 import { upload } from "./upload";
+import { order } from "../model/orders_int";
 
 export const router = Router();
 
-//all order
-router.get("/",async (req,res)=> {
-   try {
-    const [rows] = await conn.query("SELECT * FROM order");
+//all orderItems
+router.get("/onCart/:uid", async (req, res) => {
+  const { uid } = req.params;
+  try {
+    const [rows] = await conn.query(
+      "SELECT i.*, g.* FROM orderItems i JOIN games g ON i.game_id = g.game_id WHERE i.user_id = ?  AND i.state = 'add cart'",
+      [Number(uid)]
+    );
     res.status(200).json(rows);
-    console.log("orders on database: ", rows);
+    console.log("game on cart: ", rows);
   } catch (err: any) {
     console.error(err);
     return res.status(500).json({ error: err.message });
   }
-
 });
 //--------------------------------------------------------
-//insert order status on orderItems 
-router.post("/addCart/:gameId",async (req,res) =>{
-     const gid = parseInt(req.params.gameId);
-     // const {uid} = req.user; //,authMiddleware  //ใข้ต้องจะใช้เส้นนี้จริงๆ
+// state = add cart
+router.post("/addCart/:gameId/", authMiddleware, async (req, res) => {
+  const gid = parseInt(req.params.gameId);
+  const uid = parseInt(req.user.userId);
 
-     console.log('[backend]:game id',gid);
-     //  console.log('[backend]:user id',uid);
-
-     // const {price,}
-     try{
-
-     }catch(e){
-
-     };
-     
-
-
-
-
-});
-//------------------------------------------------------- 
-
-
-//cart page
-router.post("/cart/:game_id", async (req, res) => {
-  const gameId = req.params.game_id;
-  const { userLogged } = req.user;
+  console.log("[backend]: game id", gid);
+  console.log("[backend]: user id", uid);
 
   try {
-    if (!gameId || !userLogged) {
-      return res
-        .status(400)
-        .json({ message: "gameId and userId are required." });
-    }
-
-    const [rows] = await conn.query("SELECT price FROM games WHERE id = ?", [
-      gameId,
-    ]);
-    const game = rows as Games[];
-
-    if (game.length === 0) {
-      return res.status(404).json({ message: "Game not found." });
-    }
-    const priceFromGames = game[0].price;
-
-    const insertSql =
-      "INSERT INTO orderItems (game_id, user_id, price, state) VALUES (?, ?, ?, ?)";
-
-    const insertValues = [gameId, userLogged, priceFromGames, 1];
-
-    const [insertResult] = await conn.query(insertSql, insertValues);
-    const header = insertResult as ResultSetHeader;
-
-    if (header.insertId > 0) {
-      console.log(`Item added to cart with ID: ${header.insertId}`);
-
-      return res.status(201).json({
-        message: "Item added to cart successfully!",
-        itemData: {
-          itemId: header.insertId,
-          gameId: gameId,
-          userId: userLogged,
-          price: priceFromGames,
-          state: 1,
-        },
+    // ตรวจสอบค่าเบื้องต้น
+    if (!gid || !uid) {
+      return res.status(400).json({
+        message: "Missing gameId, userId value!",
       });
-    } else {
-      throw new Error("Failed to add item to cart.");
-    }
-  } catch (error) {
-    console.error("Error while adding item to cart:", error);
-    return res.status(500).json({ message: "Internal Server Error" });
-  }
-});
-//-------------------------------------------------------------
-
-router.post("/purchase/:gameId", async (req, res) => {
-  const gameId = parseInt(req.params.gameId);
-  const userId = req.user?.id;
-  const connection = await conn.getConnection();
-
-  try {
-    if (!gameId || !userId) {
-      return res
-        .status(400)
-        .json({ message: "Invalid Game ID or User not authenticated." });
     }
 
-    await connection.beginTransaction();
-
-    const [games] = await connection.query(
-      "SELECT price FROM games WHERE id = ?",
-      [gameId]
+    const [games] = await conn.query<RowDataPacket[]>(
+      "SELECT name, price FROM games WHERE game_id = ?",
+      [gid]
     );
-    const game = games as Games[];
-    if (game.length === 0) {
-      throw new Error("Game not found.");
+    if (games.length === 0) {
+      throw new Error("Game not found");
     }
-    const gamePrice = game[0].price;
+    const gamePrice = games[0].price;
 
-    const orderSql =
-      "INSERT INTO orders (user_id, total_price, order_date) VALUES (?, ?, ?)";
-    const [orderResult] = await connection.query(orderSql, [
-      userId,
-      gamePrice,
-      new Date(),
-    ]);
-    const headerOrder = orderResult as ResultSetHeader;
-    const newOrderId = headerOrder.insertId;
+    //ตรวจสอบว่า user เคยซื้อเกมนี้แล้วหรือยัง
+    const [boughtItems] = await conn.query(
+      "SELECT * FROM orderItems WHERE game_id = ? AND user_id = ? AND state = 'buyed'",
+      [gid, uid]
+    );
 
-    if (newOrderId <= 0) {
-      throw new Error("Failed to create an order.");
+    if ((boughtItems as any[]).length > 0) {
+      return res
+        .status(409)
+        .json({ message: "Conflict: You have already bought this game!" });
     }
 
-    const itemSql =
-      "INSERT INTO orderItems (order_id, game_id, user_id, price, state) VALUES (?, ?, ?, ?, ?)";
+    const [checkStatus] = await conn.query(
+      "SELECT * FROM orderItems WHERE game_id = ? AND user_id = ? AND state = 'check order'",
+      [gid, uid]
+    );
 
-    const [itemResult] = await connection.query(itemSql, [
-      newOrderId,
-      gameId,
-      userId,
-      gamePrice,
-      4,
-    ]);
-    const headerItem = itemResult as ResultSetHeader;
+    if ((checkStatus as any[]).length > 0) {
+      await conn.query(
+        "UPDATE orderItems SET state = 'add cart', price = ? WHERE game_id = ? AND user_id = ?",
+        [gamePrice, gid, uid]
+      );
+      return res.status(200).json({
+        message: "Cancel check order ,Order updated to add cart successfully.",
+      });
+    }
+    const [insertResult] = await conn.query(
+      "INSERT INTO orderItems (game_id, user_id, price, state) VALUES (?, ?, ?, ?)",
+      [gid, uid, gamePrice, "add cart"]
+    );
 
-    if (headerItem.insertId <= 0) {
-      throw new Error("Failed to create an order item.");
+    if ((insertResult as any).affectedRows === 0) {
+      return res.status(500).json({ message: "Failed to add item to cart." });
     }
 
-    await connection.commit();
-
-    return res.status(201).json({
-      message: "Purchase successful!",
-      orderId: newOrderId,
-      itemId: headerItem.insertId,
-    });
-  } catch (error) {
-    await connection.rollback();
-    console.error("Error during purchase transaction:", error);
+    res.status(200).json({ message: "Game added to cart successfully!" });
+  } catch (e) {
+    console.error("Error during add cart process:", e);
     return res.status(500).json({ message: "Internal Server Error" });
-  } finally {
-    connection.release();
   }
-});
-
-//--------------------------------------------------
-router.put("/update/:id",upload.single('image'),async (req,res) =>{
-const game_Id = parseInt(req.params.id);
-
-try {
-    if (!(game_Id)) {
-          return res.status(400).json({ message: "not found game value!" });
-        }
-
-const {name,price,genres,detail} = req.body;
-
-const image = req.file;
-
-const updates:string[] = [];
-const values: any[] = [];
-
-if(name){
-  updates.push("name = ?");
-  values.push(name);
-  console.log("new name :",name);
-}else{
-  return;
-}
-if(price){
-  updates.push("price = ?");
-  values.push(price);
-    console.log("new price :",price);
-}
-
-if(genres){
-  updates.push("genres = ?");
-  values.push(genres);
-}
-if(image){
-  updates.push("image = ?");
-  values.push(image?.filename);
-  console.log("New image file object:", image);
-console.log("New image file path:", image?.path);
-}
-if(detail){
-  updates.push("detail = ?");
-  values.push(detail);
-}
-if(updates.length === 0){
-  return res.status(400).json({message: "No fields to update."});
-}
-
-values.push(game_Id);
-const sql = `UPDATE games SET ${updates.join(", ")} WHERE game_id = ?`;
-
-await conn.query(sql, values);
-
-res.json({message:  `Game with ID ${name} updated successfully.` });
-
-} catch (error) {
-  console.error("Update Games Error:", error);
-        res.status(500).json({ error: "Internal Server Error" });
-
-}
-
 });
 //-------------------------------------------------------
-
-router.put("/update/:state", async (req, res) => {
-  const { state } = req.body;
+// state = 2 :pre data order
+router.put("/checkOrder/:gameId", async (req, res) => {
+  const gid = parseInt(req.params.gameId);
+  const uid = req.user.userId;
+  console.log("[backend]:game id", gid);
+  console.log("[backend]:user id", uid);
   try {
-    if (!state) {
-      return res.status(400).json({ message: "Invalid state value" });
+    if (!gid || !uid) {
+      return res
+        .status(400)
+        .json({ message: "not found gameId or userId or price value!" });
     }
 
-    const updates: string[] = [];
-    const values: any[] = [];
-
-    if (state == 1) {
-      updates.push("state = ?");
-      values.push(2);
-      console.log("update state 2 => check order");
-    } else if (state == 2) {
-      updates.push("state = ?");
-      values.push(3);
-      console.log("update state 3 => purchased");
+    const [games] = await conn.query<RowDataPacket[]>(
+      "SELECT name, price FROM games WHERE game_id = ?",
+      [gid]
+    );
+    if (games.length === 0) {
+      throw new Error("Game not found");
     }
-    if (updates.length === 0) {
-      return res.status(400).json({ message: "No fields to update" });
+    const gamePrice = games[0].price;
+    const checkItems =
+      "SELECT * FROM orderItems WHERE game_id = ? AND user_id = ? AND state ='add cart";
+    if (checkItems.length == 0) {
+      return res.status(401).json({ message: "Invalid order on cart" });
     }
-    values.push(state);
-    const updatesOrderItems = `UPDATE orderItems SET ${updates.join(
-      ", "
-    )} WHERE state = ?`;
-
-    const [resultsOrdersItems] = await conn.query(updatesOrderItems, values);
-    const header = resultsOrdersItems as ResultSetHeader;
-    res.json({
-      message: `Order  state:  ${state} updated successfully.`,
-    });
-  } catch (error) {
-    console.error("Error during Update State process:", error);
+    if (checkItems.length > 0) {
+      return res.status(409).json({ message: "this game is already!" });
+    }
+    const [results] = await conn.query(
+      "UPDATE orderItems SET state = 'check', price = ? WHERE game_id = ? AND user_id = ?",
+      [gamePrice, gid, uid]
+    );
+  } catch (e) {
+    console.log("Error during add cart process", e);
     return res.status(500).json({ message: "Internal Server Error" });
   }
 });
-export default router;
+//-------------------------------------------------------
+router.delete("/removeItem/:itemId", authMiddleware, async (req, res) => {
+  const itemId = parseInt(req.params.itemId);
+  console.log("Data from Token (authMiddleware):", req.user);
+  const userId = req.user.userId; // ID จาก Token
+
+  try {
+    if (!itemId) {
+      return res.status(400).json({ message: "Item ID is required." });
+    }
+
+    // 1. ตรวจสอบก่อนว่าสินค้านี้ (item_oid) เป็นของ user คนนี้จริงหรือไม่
+    const [rows] = await conn.query<RowDataPacket[]>(
+      "SELECT user_id FROM orderItems WHERE item_oid = ?",
+      [itemId]
+    );
+
+    if (rows.length === 0) {
+      return res.status(404).json({ message: "Item not found in cart." });
+    }
+    // ตรวจสอบว่า user_id ตรงกับ userId จาก token หรือไม่
+    if (rows[0].user_id !== userId) {
+      return res
+        .status(403)
+        .json({ message: "Forbidden: Item does not belong to you." });
+    }
+
+    // 2. ถ้าทุกอย่างถูกต้อง, สั่งลบ
+    const [deleteResult] = await conn.query(
+      "DELETE FROM orderItems WHERE item_oid = ?",
+      [itemId]
+    );
+
+    const header = deleteResult as ResultSetHeader;
+    if (header.affectedRows === 0) {
+      return res.status(404).json({ message: "Item not found." });
+    }
+
+    // 3. ส่งสถานะสำเร็จกลับไป
+    res.status(200).json({ message: "Item removed successfully." });
+  } catch (error) {
+    console.error("Error deleting cart item:", error);
+    return res.status(500).json({ message: "Internal Server Error" });
+  }
+});
